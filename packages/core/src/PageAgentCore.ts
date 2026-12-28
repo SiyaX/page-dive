@@ -3,12 +3,21 @@
  * Copyright (C) 2026 SimonLuvRamen
  * All rights reserved.
  */
-import { InvokeError, LLM, type Tool } from '@page-agent/llms'
-import type { BrowserState, PageController } from '@page-agent/page-controller'
+import { InvokeError, LLM, type StreamResult, type Tool } from '@page-agent/llms'
+import type { BrowserState, ElementSafetyMeta, PageController } from '@page-agent/page-controller'
 import chalk from 'chalk'
 import * as z from 'zod/v4'
 
 import SYSTEM_PROMPT from './prompts/system_prompt.md?raw'
+import { SafetyGate, scrubSensitiveText } from './safety'
+import {
+	type ParsedActionLine,
+	StreamGuard,
+	StreamLineParser,
+	buildRealtimeSystemPrompt,
+	matchInstantCommand,
+	parseCommandLine,
+} from './stream'
 import { tools } from './tools'
 import type {
 	AgentActivity,
@@ -24,6 +33,8 @@ import type {
 import { assert, fetchLlmsTxt, normalizeResponse, suppress, uid, waitFor } from './utils'
 
 export { tool, type PageAgentTool, type ToolContext } from './tools'
+export * from './safety'
+export * from './stream'
 export type * from './types'
 
 export type PageAgentCoreConfig = AgentConfig & { pageController: PageController }
@@ -82,6 +93,7 @@ export class PageAgentCore extends EventTarget {
 
 	#status: AgentStatus = 'idle'
 	#llm: LLM
+	#safetyGate: SafetyGate
 	/**
 	 * Task cancellation primitive: its signal reaches the LLM fetch, tools
 	 * (via `ctx.signal`) and async callbacks. Aborted only by `stop`/`dispose`
@@ -111,6 +123,11 @@ export class PageAgentCore extends EventTarget {
 		this.config = { ...config, maxSteps: config.maxSteps ?? 40 }
 
 		this.#llm = new LLM(this.config)
+		this.#safetyGate = new SafetyGate({
+			enabled: config.safety?.enabled ?? Boolean(config.realtime),
+			onConfirm: config.safety?.onConfirm,
+			extraDangerKeywords: config.safety?.extraDangerKeywords,
+		})
 		this.tools = new Map(tools)
 		this.pageController = config.pageController
 
@@ -120,7 +137,7 @@ export class PageAgentCore extends EventTarget {
 			this.history.push({
 				type: 'error',
 				message: String(lastError),
-				rawResponse: (lastError as InvokeError).rawResponse,
+				rawResponse: (lastError as InvokeError)?.rawResponse,
 			})
 			this.history.push({
 				type: 'retry',
@@ -218,6 +235,7 @@ export class PageAgentCore extends EventTarget {
 
 		this.history = []
 		this.#observations = []
+		this.#safetyGate.reset()
 		this.#states = { totalWaitTime: 0, lastURL: '', browserState: null }
 		this.#abortController = new AbortController()
 		const signal = this.#abortController.signal
@@ -240,13 +258,75 @@ export class PageAgentCore extends EventTarget {
 
 		let step = 0
 		let taskResult: ExecutionResult
-		let finalStatus: AgentStatus = 'error'
+		let finalStatus!: AgentStatus
 
 		await suppress(() => this.pageController.showMask())
 
 		// graceful exit
 		try {
 			await onBeforeTask?.(this)
+
+			// Phase 1 fast path: 1ms Instant Commands (zero LLM call, still gated by SafetyGate)
+			const instantEnabled = this.config.enableInstantCommands ?? Boolean(this.config.realtime)
+			const instant = instantEnabled ? matchInstantCommand(task, this.tools) : null
+			if (instant) {
+				let stepRecorded = false
+				try {
+					signal.throwIfAborted()
+					if (instant.requiresDomIndex) {
+						await this.pageController.updateTree()
+					}
+					const exec = await this.#executeGuardedTool(instant.toolName, instant.input)
+					this.#emitHistoryChange({
+						type: 'step',
+						stepIndex: 0,
+						reflection: {
+							next_goal: `Instant command: ${instant.raw}`,
+						},
+						action: {
+							name: instant.toolName,
+							input: exec.safeInput,
+							output: exec.output,
+						},
+						usage: {
+							promptTokens: 0,
+							completionTokens: 0,
+							totalTokens: 0,
+						},
+					})
+					stepRecorded = true
+
+					const success = !exec.blocked && !exec.output.startsWith('❌')
+					taskResult = {
+						success,
+						data: exec.output,
+						history: this.history,
+					}
+					this.#lastResult = taskResult
+					finalStatus = success ? 'completed' : 'error'
+				} catch (error: unknown) {
+					const isAbortError =
+						(error as any)?.name === 'AbortError' || (error as any)?.rawError?.name === 'AbortError'
+					if (!isAbortError) console.error('Task failed', error)
+					const message = isAbortError ? 'Task aborted' : String(error)
+					this.#emitActivity({ type: 'error', message })
+					this.#emitHistoryChange({ type: 'error', message, rawResponse: error })
+					taskResult = {
+						success: false,
+						data: message,
+						history: this.history,
+					}
+					this.#lastResult = taskResult
+					finalStatus = isAbortError ? 'stopped' : 'error'
+				} finally {
+					if (stepRecorded) {
+						await onAfterStep?.(this, this.history)
+					}
+				}
+
+				await onAfterTask?.(this, taskResult)
+				return taskResult
+			}
 
 			while (true) {
 				await onBeforeStep?.(this, step)
@@ -255,9 +335,21 @@ export class PageAgentCore extends EventTarget {
 				try {
 					console.group(`step: ${step}`)
 
-					// @note It's convenient to treat stepDelay as part of the next step.
+					// @note It's convenient to treat stepDelay / DOM settlement as part of the next step.
 					// Maybe move it to a dedicated try block for better semantics?
-					if (step > 0) await waitFor(stepDelay, signal)
+					if (step > 0) {
+						if (
+							this.config.realtime &&
+							typeof this.pageController.waitForDomSettled === 'function'
+						) {
+							await this.pageController.waitForDomSettled({
+								...this.config.domSettledOptions,
+								signal,
+							})
+						} else {
+							await waitFor(stepDelay, signal)
+						}
+					}
 
 					signal.throwIfAborted()
 
@@ -268,57 +360,76 @@ export class PageAgentCore extends EventTarget {
 					this.#states.browserState = await this.pageController.getBrowserState()
 					await this.#handleObservations(step)
 
-					// assemble prompts
+					let finishedResult: { success: boolean; text: string } | null = null
 
-					const messages = [
-						{ role: 'system' as const, content: this.#getSystemPrompt() },
-						{ role: 'user' as const, content: await this.#assembleUserPrompt() },
-					]
+					if (this.config.realtime) {
+						finishedResult = await this.#executeRealtimeStep(step)
+					} else {
+						// assemble prompts
 
-					const macroTool = { AgentOutput: this.#packMacroTool() }
+						const messages = [
+							{ role: 'system' as const, content: this.#getSystemPrompt() },
+							{ role: 'user' as const, content: await this.#assembleUserPrompt() },
+						]
 
-					// invoke LLM
+						const macroTool = { AgentOutput: this.#packMacroTool() }
 
-					console.log(chalk.blue.bold('🧠 Thinking...'))
-					this.#emitActivity({ type: 'thinking' })
+						// invoke LLM
 
-					const result = await this.#llm.invoke(messages, macroTool, signal, {
-						toolChoiceName: 'AgentOutput',
-						normalizeResponse: (res) => normalizeResponse(res, this.tools),
-					})
+						console.log(chalk.blue.bold('🧠 Thinking...'))
+						this.#emitActivity({ type: 'thinking' })
 
-					// assemble history
+						const result = await this.#llm.invoke(messages, macroTool, signal, {
+							toolChoiceName: 'AgentOutput',
+							normalizeResponse: (res) => normalizeResponse(res, this.tools),
+						})
 
-					const macroResult = result.toolResult as MacroToolResult
-					const input = macroResult.input
-					const output = macroResult.output
-					const reflection: Partial<AgentReflection> = {
-						evaluation_previous_goal: input.evaluation_previous_goal,
-						memory: input.memory,
-						next_goal: input.next_goal,
+						// assemble history
+
+						const macroResult = result.toolResult as MacroToolResult
+						const input = macroResult.input
+						const output = macroResult.output
+						const reflection: Partial<AgentReflection> = {
+							evaluation_previous_goal: input.evaluation_previous_goal,
+							memory: input.memory,
+							next_goal: input.next_goal,
+						}
+						const actionName = Object.keys(input.action)[0]
+						const action: AgentStepEvent['action'] = {
+							name: actionName,
+							input: input.action[actionName],
+							output: output,
+						}
+
+						this.#emitHistoryChange({
+							type: 'step',
+							stepIndex: step,
+							reflection,
+							action,
+							usage: result.usage,
+							rawResponse: result.rawResponse,
+							rawRequest: result.rawRequest,
+						})
+
+						if (actionName === 'done') {
+							finishedResult = {
+								success: action.input?.success ?? false,
+								text: action.input?.text || 'no text provided',
+							}
+						}
 					}
-					const actionName = Object.keys(input.action)[0]
-					const action: AgentStepEvent['action'] = {
-						name: actionName,
-						input: input.action[actionName],
-						output: output,
-					}
 
-					this.#emitHistoryChange({
-						type: 'step',
-						stepIndex: step,
-						reflection,
-						action,
-						usage: result.usage,
-						rawResponse: result.rawResponse,
-						rawRequest: result.rawRequest,
-					})
-
-					if (actionName === 'done') {
-						const success = action.input?.success ?? false
-						const data = action.input?.text || 'no text provided'
-						console.log(chalk.green.bold('Task completed'), success, data)
-						taskResult = { success, data, history: this.history }
+					if (finishedResult) {
+						console.log(
+							chalk.green.bold('Task completed'),
+							finishedResult.success,
+							finishedResult.text
+						)
+						taskResult = {
+							success: finishedResult.success,
+							data: finishedResult.text,
+							history: this.history,
+						}
 						this.#lastResult = taskResult
 						finalStatus = 'completed'
 						break
@@ -326,7 +437,8 @@ export class PageAgentCore extends EventTarget {
 				} catch (error: unknown) {
 					// catch block must not throw error. otherwise the error may be overridden if finally block also throws error.
 
-					const isAbortError = (error as any)?.name === 'AbortError'
+					const isAbortError =
+						(error as any)?.name === 'AbortError' || (error as any)?.rawError?.name === 'AbortError'
 					if (!isAbortError) console.error('Task failed', error)
 					const message = isAbortError ? 'Task aborted' : String(error)
 					this.#emitActivity({ type: 'error', message: message })
@@ -372,6 +484,249 @@ export class PageAgentCore extends EventTarget {
 			resolveRunning()
 			this.#setStatus(finalStatus)
 		}
+	}
+
+	/**
+	 * Execute a single Phase 1 Action-First streaming step.
+	 * Dispatches the first complete action line immediately upon newline while
+	 * trailing `@memory` / `@eval` lines continue streaming in parallel.
+	 */
+	async #executeRealtimeStep(step: number): Promise<{ success: boolean; text: string } | null> {
+		const systemPrompt =
+			this.config.customSystemPrompt || buildRealtimeSystemPrompt(this.tools, this.config.language)
+
+		const messages = [
+			{ role: 'system' as const, content: systemPrompt },
+			{ role: 'user' as const, content: await this.#assembleUserPrompt() },
+		]
+
+		console.log(chalk.blue.bold('⚡ Streaming (Action-First)...'))
+		this.#emitActivity({ type: 'thinking' })
+
+		const guard = new StreamGuard()
+		const parser = new StreamLineParser()
+		const reflection: Partial<AgentReflection> = {}
+		const rejectedLines: string[] = []
+
+		const dispatchState: {
+			action: ParsedActionLine | null
+			promise: Promise<{
+				output: string
+				safeInput: Record<string, any>
+				blocked: boolean
+			}> | null
+		} = { action: null, promise: null }
+
+		const handleCompleteLine = (line: string) => {
+			const parsed = parseCommandLine(line)
+			if (parsed.kind === 'empty') return
+
+			if (parsed.kind === 'meta') {
+				if (parsed.value) {
+					reflection[parsed.field] = parsed.value
+				}
+				return
+			}
+
+			if (parsed.kind === 'action') {
+				// Phase 1 strict single-step: execute ONLY the first action line per turn
+				if (dispatchState.action) return
+				dispatchState.action = parsed
+				guard.commit(line + '\n')
+				dispatchState.promise = this.#executeGuardedTool(parsed.toolName, parsed.input)
+				return
+			}
+
+			if (!dispatchState.action) {
+				rejectedLines.push(`${parsed.raw} (${parsed.reason})`)
+			}
+		}
+
+		const streamGen = this.#llm.stream(messages, this.#abortController.signal, {
+			maxTokens: this.config.streamMaxTokens ?? 300,
+		})
+
+		let streamResult: StreamResult = {
+			content: '',
+			finishReason: null,
+			truncated: false,
+			usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+		}
+		while (true) {
+			const next = await streamGen.next()
+			if (next.done) {
+				streamResult = next.value
+				break
+			}
+			const safeDelta = guard.accept(next.value)
+			if (guard.diverged) {
+				this.pushObservation(
+					'Stream retry diverged from already-executed action; re-observing fresh DOM.'
+				)
+				await streamGen.return(streamResult)
+				break
+			}
+			for (const line of parser.push(safeDelta)) {
+				handleCompleteLine(line)
+			}
+		}
+
+		if (!guard.diverged) {
+			for (const line of parser.finish(streamResult.truncated)) {
+				handleCompleteLine(line)
+			}
+		}
+
+		if (dispatchState.action && dispatchState.promise) {
+			const actionToRecord = dispatchState.action
+			const exec = await dispatchState.promise
+
+			this.#emitHistoryChange({
+				type: 'step',
+				stepIndex: step,
+				reflection,
+				action: {
+					name: actionToRecord.toolName,
+					input: exec.safeInput,
+					output: exec.output,
+				},
+				usage: streamResult.usage,
+				rawResponse: streamResult.content,
+				rawRequest: streamResult.rawRequest,
+			})
+
+			if (actionToRecord.toolName === 'done') {
+				return {
+					success: actionToRecord.input?.success ?? true,
+					text: actionToRecord.input?.text || 'no text provided',
+				}
+			}
+
+			return null
+		}
+
+		// No valid action line was produced (e.g. truncated before newline or syntax error)
+		const reason = streamResult.truncated
+			? 'Response was truncated before a complete action line; discarded for safety. Output a concise single action on line 1.'
+			: rejectedLines.length > 0
+				? `Invalid command line(s): ${rejectedLines.join('; ')}. Output one valid command on line 1.`
+				: 'Empty response with no valid command. Output one valid command on line 1.'
+
+		this.pushObservation(reason)
+		return null
+	}
+
+	/**
+	 * Validate, gate with local <1ms SafetyGate, execute a tool, and scrub sensitive inputs.
+	 */
+	async #executeGuardedTool(
+		toolName: string,
+		rawInput: Record<string, any>
+	): Promise<{ output: string; safeInput: Record<string, any>; blocked: boolean }> {
+		const signal = this.#abortController.signal
+		signal.throwIfAborted()
+
+		const tool = this.tools.get(toolName)
+		if (!tool) {
+			return {
+				output: `❌ Unknown tool "${toolName}"`,
+				safeInput: rawInput,
+				blocked: true,
+			}
+		}
+
+		const validation = tool.inputSchema.safeParse(rawInput)
+		if (!validation.success) {
+			return {
+				output: `❌ Invalid arguments for "${toolName}": ${z.prettifyError(validation.error)}`,
+				safeInput: rawInput,
+				blocked: true,
+			}
+		}
+
+		const parsedInput = validation.data as Record<string, any>
+
+		let elementMeta: ElementSafetyMeta | null = null
+		if (
+			typeof parsedInput.index === 'number' &&
+			typeof this.pageController.getElementMeta === 'function'
+		) {
+			try {
+				elementMeta = await this.pageController.getElementMeta(parsedInput.index)
+			} catch {
+				elementMeta = null
+			}
+		}
+
+		const verdict = this.#safetyGate.assess(toolName, parsedInput, elementMeta)
+
+		const redactedLabel =
+			verdict.scrubInput && typeof parsedInput.text === 'string'
+				? scrubSensitiveText(parsedInput.text, verdict.category || 'secret')
+				: null
+
+		const safeInput = redactedLabel !== null ? { ...parsedInput, text: redactedLabel } : parsedInput
+
+		if (verdict.decision === 'deny') {
+			return {
+				output: `⛔ Action blocked by safety gate: ${verdict.reason}`,
+				safeInput,
+				blocked: true,
+			}
+		}
+
+		if (verdict.decision === 'confirm') {
+			const approved = await this.#safetyGate.confirm(
+				{
+					toolName,
+					input: safeInput,
+					verdict,
+					elementMeta,
+				},
+				this.onAskUser ? (q) => this.onAskUser!(q, { signal }) : undefined
+			)
+			signal.throwIfAborted()
+			if (!approved) {
+				return {
+					output: `⛔ Action cancelled by safety gate: ${verdict.reason}`,
+					safeInput,
+					blocked: true,
+				}
+			}
+		}
+
+		console.log(chalk.blue.bold(`Executing tool: ${toolName}`), safeInput)
+		this.#emitActivity({ type: 'executing', tool: toolName, input: safeInput })
+
+		const startTime = Date.now()
+		let output = await tool.execute.bind(this)(parsedInput, { signal })
+		// Enforce abort even if the tool ignored the signal and resolved normally.
+		signal.throwIfAborted()
+		const duration = Date.now() - startTime
+
+		this.#safetyGate.recordExecuted(toolName, parsedInput, elementMeta)
+
+		// Never leak raw secret values into history or activity logs
+		if (redactedLabel !== null && typeof parsedInput.text === 'string' && parsedInput.text) {
+			output = output.split(parsedInput.text).join(redactedLabel)
+		}
+
+		console.log(chalk.green.bold(`Tool (${toolName}) executed for ${duration}ms`), output)
+		this.#emitActivity({
+			type: 'executed',
+			tool: toolName,
+			input: safeInput,
+			output,
+			duration,
+		})
+
+		if (toolName === 'wait') {
+			this.#states.totalWaitTime += parsedInput?.seconds || 0
+		} else {
+			this.#states.totalWaitTime = 0
+		}
+
+		return { output, safeInput, blocked: false }
 	}
 
 	/**
@@ -549,7 +904,14 @@ export class PageAgentCore extends EventTarget {
 		if (currentURL !== this.#states.lastURL) {
 			this.pushObservation(`Page navigated to → ${currentURL}`)
 			this.#states.lastURL = currentURL
-			await waitFor(0.5) // wait for page to stabilize
+			if (this.config.realtime && typeof this.pageController.waitForDomSettled === 'function') {
+				await this.pageController.waitForDomSettled({
+					...this.config.domSettledOptions,
+					signal: this.#abortController.signal,
+				})
+			} else {
+				await waitFor(0.5, this.#abortController.signal) // wait for page to stabilize
+			}
 		}
 
 		// Remaining steps warning

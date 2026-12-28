@@ -51,6 +51,42 @@ export interface InvokeOptions {
 }
 
 /**
+ * Stream options for SSE text streaming
+ */
+export interface StreamOptions {
+	maxTokens?: number
+	stop?: string[]
+}
+
+/**
+ * Incremental chunk yielded during SSE streaming
+ */
+export interface StreamChunk {
+	/** Incremental text delta */
+	delta: string
+	/** Cumulative character offset at the start of this delta */
+	offset: number
+	/** 0-based retry attempt number (used by StreamGuard to detect retry divergence) */
+	attempt: number
+	/** Provider finish reason when reported */
+	finishReason?: string | null
+	/** Token usage when reported (usually in final chunk) */
+	usage?: InvokeResult['usage']
+}
+
+/**
+ * Final summary returned when SSE stream completes
+ */
+export interface StreamResult {
+	content: string
+	finishReason: string | null
+	/** True when the stream ended due to max_tokens truncation */
+	truncated: boolean
+	usage: InvokeResult['usage']
+	rawRequest?: unknown
+}
+
+/**
  * LLM Client interface
  * Note: Does not use generics because each tool in the tools array has different types
  */
@@ -61,6 +97,13 @@ export interface LLMClient {
 		abortSignal?: AbortSignal,
 		options?: InvokeOptions
 	): Promise<InvokeResult>
+
+	stream?(
+		messages: Message[],
+		abortSignal?: AbortSignal,
+		options?: StreamOptions,
+		attempt?: number
+	): AsyncGenerator<StreamChunk, StreamResult, void>
 }
 
 /**

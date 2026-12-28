@@ -48,14 +48,22 @@ export async function waitFor(seconds: number): Promise<void> {
 	await new Promise((resolve) => setTimeout(resolve, seconds * 1000))
 }
 
+export { waitForDomSettled, type DomSettledOptions } from './domSettled'
+
 // ======= mask events =======
 
 /**
  * Move the visual pointer to a position within an element.
  * @param x - x coordinate in the element's document viewport
  * @param y - y coordinate in the element's document viewport
+ * @param options - pass `{ immediate: true }` to skip the 300ms visual travel delay
  */
-export async function movePointerToElement(element: HTMLElement, x: number, y: number) {
+export async function movePointerToElement(
+	element: HTMLElement,
+	x: number,
+	y: number,
+	options?: { immediate?: boolean }
+) {
 	const offset = getIframeOffset(element)
 
 	window.dispatchEvent(
@@ -64,7 +72,9 @@ export async function movePointerToElement(element: HTMLElement, x: number, y: n
 		})
 	)
 
-	await waitFor(0.3)
+	if (!options?.immediate) {
+		await waitFor(0.3)
+	}
 }
 
 export async function clickPointer() {

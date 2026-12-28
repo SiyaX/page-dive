@@ -1,10 +1,10 @@
 import domTree from './dom_tree/index.js'
-import {
+import type {
 	ElementDomNode,
 	FlatDomTree,
 	InteractiveElementDomNode,
 	TextDomNode,
-} from './dom_tree/type'
+} from './dom_tree/type.js'
 
 /**
  * Viewport expansion for DOM tree extraction.
@@ -167,6 +167,36 @@ interface TreeNode {
 	extra?: Record<string, any>
 }
 
+const SENSITIVE_AUTOCOMPLETE_RE =
+	/\b(current-password|new-password|cc-number|cc-csc|cc-exp|cc-exp-month|cc-exp-year|one-time-code)\b/i
+
+const SENSITIVE_NAME_ID_RE =
+	/(password|passwd|passcode|pwd|cvv|cvc|card[_-]?num|credit[_-]?card|secret[_-]?key|api[_-]?key|ssn)/i
+
+/**
+ * Detect whether a DOM element represents a password, credential, or payment secret field
+ * whose value must never be exposed in dehydrated DOM snapshots.
+ */
+export function isSensitiveFieldAttributes(
+	tagName?: string,
+	attrs?: Record<string, string>
+): boolean {
+	if (!attrs) return false
+	const tag = (tagName || '').toLowerCase()
+	const type = (attrs.type || '').toLowerCase().trim()
+	if (type === 'password') return true
+
+	const autocomplete = attrs.autocomplete || ''
+	if (autocomplete && SENSITIVE_AUTOCOMPLETE_RE.test(autocomplete)) return true
+
+	if (tag === 'input' || tag === 'textarea') {
+		const nameOrId = `${attrs.name || ''} ${attrs.id || ''}`.trim()
+		if (nameOrId && SENSITIVE_NAME_ID_RE.test(nameOrId)) return true
+	}
+
+	return false
+}
+
 /**
  * 对应 python 中的 views::clickable_elements_to_string,
  * 将 dom 信息处理成适合 llm 阅读的文本格式
@@ -203,6 +233,7 @@ export function flatTreeToString(
 		'role',
 		'value',
 		'placeholder',
+		'autocomplete',
 		'data-date-format',
 		'alt',
 		'aria-label',
@@ -328,6 +359,14 @@ export function flatTreeToString(
 
 				if (includeAttrs.length > 0 && node.attributes) {
 					const attributesToInclude = matchAttributes(node.attributes, includeAttrs)
+
+					// Fail-closed privacy masking: never expose password/payment/credential field values
+					if (
+						isSensitiveFieldAttributes(node.tagName, node.attributes) &&
+						'value' in attributesToInclude
+					) {
+						attributesToInclude.value = '[REDACTED]'
+					}
 
 					// Remove duplicate values (for attributes longer than 5 chars)
 					const keys = Object.keys(attributesToInclude)
@@ -526,6 +565,7 @@ export function getElementTextMap(simplifiedHTML: string) {
 }
 
 export function cleanUpHighlights() {
+	if (typeof window === 'undefined') return
 	const cleanupFunctions = (window as any)._highlightCleanupFunctions || []
 	for (const cleanup of cleanupFunctions) {
 		if (typeof cleanup === 'function') {
@@ -537,33 +577,35 @@ export function cleanUpHighlights() {
 }
 
 // 监听 URL 的任何变化，立刻清空 highLights
-window.addEventListener('popstate', () => {
-	// console.log('URL changed (popstate), highlights cleaned up.')
-	cleanUpHighlights()
-})
-window.addEventListener('hashchange', () => {
-	// console.log('URL changed (hashchange), highlights cleaned up.')
-	cleanUpHighlights()
-})
-window.addEventListener('beforeunload', () => {
-	// console.log('Page is unloading, highlights cleaned up.')
-	cleanUpHighlights()
-})
-
-const navigation = (window as any).navigation
-if (navigation && typeof navigation.addEventListener === 'function') {
-	navigation.addEventListener('navigate', () => {
-		// console.log('Navigation event detected, highlights cleaned up.')
+if (typeof window !== 'undefined') {
+	window.addEventListener('popstate', () => {
+		// console.log('URL changed (popstate), highlights cleaned up.')
 		cleanUpHighlights()
 	})
-} else {
-	// 定时器
-	let currentUrl = window.location.href
-	setInterval(() => {
-		if (window.location.href !== currentUrl) {
-			currentUrl = window.location.href
-			// console.log('URL changed (interval), highlights cleaned up.')
+	window.addEventListener('hashchange', () => {
+		// console.log('URL changed (hashchange), highlights cleaned up.')
+		cleanUpHighlights()
+	})
+	window.addEventListener('beforeunload', () => {
+		// console.log('Page is unloading, highlights cleaned up.')
+		cleanUpHighlights()
+	})
+
+	const navigation = (window as any).navigation
+	if (navigation && typeof navigation.addEventListener === 'function') {
+		navigation.addEventListener('navigate', () => {
+			// console.log('Navigation event detected, highlights cleaned up.')
 			cleanUpHighlights()
-		}
-	}, 500)
+		})
+	} else {
+		// 定时器
+		let currentUrl = window.location.href
+		setInterval(() => {
+			if (window.location.href !== currentUrl) {
+				currentUrl = window.location.href
+				// console.log('URL changed (interval), highlights cleaned up.')
+				cleanUpHighlights()
+			}
+		}, 500)
+	}
 }

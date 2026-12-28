@@ -54,6 +54,11 @@ function blurLastClickedElement() {
 	}
 }
 
+export interface ActionExecutionOptions {
+	/** Skip hardcoded visual animation sleeps for low-latency realtime execution */
+	realtime?: boolean
+}
+
 /**
  * Simulate a full click following W3C Pointer Events + UI Events spec order:
  * pointerover/enter → mouseover/enter → pointerdown → mousedown → [focus] →
@@ -61,7 +66,9 @@ function blurLastClickedElement() {
  *
  * @private Internal method, subject to change at any time.
  */
-export async function clickElement(element: HTMLElement) {
+export async function clickElement(element: HTMLElement, options?: ActionExecutionOptions) {
+	const realtime = options?.realtime === true
+
 	blurLastClickedElement()
 
 	lastClickedElement = element
@@ -74,10 +81,12 @@ export async function clickElement(element: HTMLElement) {
 	const x = rect.left + rect.width / 2
 	const y = rect.top + rect.height / 2
 
-	await movePointerToElement(element, x, y)
+	await movePointerToElement(element, x, y, { immediate: realtime })
 	await clickPointer()
 
-	await waitFor(0.1)
+	if (!realtime) {
+		await waitFor(0.1)
+	}
 
 	// Hit-test to find the deepest element at click coordinates, matching
 	// real browser behavior where events target the innermost element.
@@ -122,19 +131,26 @@ export async function clickElement(element: HTMLElement) {
 	// via bubbling from target up to the interactive ancestor.
 	target.click()
 
-	await waitFor(0.2)
+	if (!realtime) {
+		await waitFor(0.2)
+	}
 }
 
 /**
  * @private Internal method, subject to change at any time.
  */
-export async function inputTextElement(element: HTMLElement, text: string) {
+export async function inputTextElement(
+	element: HTMLElement,
+	text: string,
+	options?: ActionExecutionOptions
+) {
+	const realtime = options?.realtime === true
 	const isContentEditable = element.isContentEditable
 	if (!isInputElement(element) && !isTextAreaElement(element) && !isContentEditable) {
 		throw new Error('Element is not an input, textarea, or contenteditable')
 	}
 
-	await clickElement(element)
+	await clickElement(element, options)
 
 	if (isContentEditable) {
 		// Contenteditable support (partial)
@@ -226,20 +242,27 @@ export async function inputTextElement(element: HTMLElement, text: string) {
 		element.dispatchEvent(new Event('input', { bubbles: true }))
 	}
 
-	await waitFor(0.1)
+	if (!realtime) {
+		await waitFor(0.1)
+	}
 }
 
 /**
  * @todo browser-use version is very complex and supports menu tags, need to follow up
  * @private Internal method, subject to change at any time.
  */
-export async function selectOptionElement(selectElement: HTMLSelectElement, optionText: string) {
+export async function selectOptionElement(
+	selectElement: HTMLSelectElement,
+	optionText: string,
+	options?: ActionExecutionOptions
+) {
+	const realtime = options?.realtime === true
 	if (!isSelectElement(selectElement)) {
 		throw new Error('Element is not a select element')
 	}
 
-	const options = Array.from(selectElement.options)
-	const option = options.find((opt) => opt.textContent?.trim() === optionText.trim())
+	const optionsList = Array.from(selectElement.options)
+	const option = optionsList.find((opt) => opt.textContent?.trim() === optionText.trim())
 
 	if (!option) {
 		throw new Error(`Option with text "${optionText}" not found in select element`)
@@ -248,7 +271,9 @@ export async function selectOptionElement(selectElement: HTMLSelectElement, opti
 	selectElement.value = option.value
 	selectElement.dispatchEvent(new Event('change', { bubbles: true }))
 
-	await waitFor(0.1) // Wait to ensure change event processing completes
+	if (!realtime) {
+		await waitFor(0.1) // Wait to ensure change event processing completes
+	}
 }
 
 interface ScrollableElement extends Element {
@@ -270,7 +295,12 @@ export async function scrollIntoViewIfNeeded(element: Element) {
 	}
 }
 
-export async function scrollVertically(scroll_amount: number, element?: HTMLElement | null) {
+export async function scrollVertically(
+	scroll_amount: number,
+	element?: HTMLElement | null,
+	options?: ActionExecutionOptions
+) {
+	const realtime = options?.realtime === true
 	// Element-specific scrolling if element is provided
 	if (element) {
 		const targetElement = element
@@ -391,8 +421,10 @@ export async function scrollVertically(scroll_amount: number, element?: HTMLElem
 		const scrollBefore = el!.scrollTop
 		const scrollMax = el!.scrollHeight - el!.clientHeight
 
-		el!.scrollBy({ top: dy, behavior: 'smooth' })
-		await waitFor(0.1)
+		el!.scrollBy({ top: dy, behavior: realtime ? 'auto' : 'smooth' })
+		if (!realtime) {
+			await waitFor(0.1)
+		}
 
 		const scrollAfter = el!.scrollTop
 		const scrolled = scrollAfter - scrollBefore
@@ -414,7 +446,12 @@ export async function scrollVertically(scroll_amount: number, element?: HTMLElem
 	}
 }
 
-export async function scrollHorizontally(scroll_amount: number, element?: HTMLElement | null) {
+export async function scrollHorizontally(
+	scroll_amount: number,
+	element?: HTMLElement | null,
+	options?: ActionExecutionOptions
+) {
+	const realtime = options?.realtime === true
 	// Element-specific scrolling if element is provided
 	if (element) {
 		const targetElement = element
@@ -528,8 +565,10 @@ export async function scrollHorizontally(scroll_amount: number, element?: HTMLEl
 		const scrollBefore = el!.scrollLeft
 		const scrollMax = el!.scrollWidth - el!.clientWidth
 
-		el!.scrollBy({ left: dx, behavior: 'smooth' })
-		await waitFor(0.1)
+		el!.scrollBy({ left: dx, behavior: realtime ? 'auto' : 'smooth' })
+		if (!realtime) {
+			await waitFor(0.1)
+		}
 
 		const scrollAfter = el!.scrollLeft
 		const scrolled = scrollAfter - scrollBefore

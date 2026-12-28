@@ -73,6 +73,8 @@ export function initPageController() {
 
 		switch (action) {
 			case 'get_last_update_time':
+			case 'get_element_meta':
+			case 'wait_for_dom_settled':
 			case 'get_browser_state':
 			case 'update_tree':
 			case 'clean_up_highlights':
@@ -107,6 +109,10 @@ function getMethodName(action: string): string {
 	switch (action) {
 		case 'get_last_update_time':
 			return 'getLastUpdateTime' as const
+		case 'get_element_meta':
+			return 'getElementMeta' as const
+		case 'wait_for_dom_settled':
+			return 'waitForDomSettled' as const
 		case 'get_browser_state':
 			return 'getBrowserState' as const
 		case 'update_tree':

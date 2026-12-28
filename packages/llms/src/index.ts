@@ -7,11 +7,24 @@ import type {
 	LLMConfig,
 	Message,
 	ResolvedLLMConfig,
+	StreamChunk,
+	StreamOptions,
+	StreamResult,
 	Tool,
 } from './types'
 
 export { InvokeError, InvokeErrorTypes }
-export type { InvokeOptions, InvokeResult, LLMClient, LLMConfig, Message, Tool }
+export type {
+	InvokeOptions,
+	InvokeResult,
+	LLMClient,
+	LLMConfig,
+	Message,
+	StreamChunk,
+	StreamOptions,
+	StreamResult,
+	Tool,
+}
 
 /**
  * LLM module
@@ -49,6 +62,69 @@ export class LLM extends EventTarget {
 				)
 			},
 		})
+	}
+
+	/**
+	 * Stream text completion via SSE with automatic retry on retryable errors.
+	 * Each retry increments `attempt` on yielded StreamChunks so StreamGuard can
+	 * safely deduplicate or detect prefix divergence.
+	 */
+	async *stream(
+		messages: Message[],
+		abortSignal: AbortSignal,
+		options?: StreamOptions
+	): AsyncGenerator<StreamChunk, StreamResult, void> {
+		if (!this.client.stream) {
+			throw new InvokeError(
+				InvokeErrorTypes.UNKNOWN,
+				'Configured LLMClient does not support SSE streaming'
+			)
+		}
+
+		let attempt = 0
+		let lastError: Error | null = null
+
+		while (attempt <= this.config.maxRetries) {
+			if (attempt > 0) {
+				this.dispatchEvent(
+					new CustomEvent('retry', {
+						detail: { attempt, maxAttempts: this.config.maxRetries, lastError },
+					})
+				)
+				await new Promise((resolve) => setTimeout(resolve, 100))
+			}
+
+			try {
+				abortSignal.throwIfAborted()
+
+				const gen = this.client.stream(messages, abortSignal, options, attempt)
+				while (true) {
+					const next = await gen.next()
+					if (next.done) {
+						return next.value
+					}
+					yield next.value
+				}
+			} catch (error: unknown) {
+				if (
+					(error as any)?.rawError?.name === 'AbortError' ||
+					(error as any)?.name === 'AbortError'
+				) {
+					throw error
+				}
+
+				console.error(error)
+				this.dispatchEvent(new CustomEvent('error', { detail: { error } }))
+
+				if (error instanceof InvokeError && !error.retryable) throw error
+
+				lastError = error as Error
+				attempt++
+				await new Promise((resolve) => setTimeout(resolve, 100))
+			}
+		}
+
+		throw lastError!
 	}
 }
 

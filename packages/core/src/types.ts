@@ -1,7 +1,9 @@
 import type { LLMConfig } from '@page-agent/llms'
+import type { DomSettledOptions } from '@page-agent/page-controller'
 
 // @note circular dependency but okay
 import type { PageAgentCore } from './PageAgentCore'
+import type { SafetyGateConfig } from './safety'
 import type { PageAgentTool } from './tools'
 
 /** Supported UI languages */
@@ -154,10 +156,43 @@ export interface AgentConfig extends LLMConfig {
 	customSystemPrompt?: string
 
 	/**
-	 * Delay between steps in seconds.
+	 * Delay between steps in seconds (used when `realtime` is false).
 	 * @default 0.4
 	 */
 	stepDelay?: number
+
+	/**
+	 * Enable Phase 1 realtime single-step streaming mode:
+	 * - Action-First SSE streaming (dispatches first action line on newline while @memory streams)
+	 * - 1ms Instant Commands fast path
+	 * - Dynamic DOM settlement waiting instead of hardcoded sleeps
+	 * - Local <1ms DOM semantic SafetyGate
+	 * @default false
+	 */
+	realtime?: boolean
+
+	/**
+	 * Enable 1ms instant command interception before invoking the LLM.
+	 * Defaults to `true` when `realtime` is enabled, `false` otherwise.
+	 */
+	enableInstantCommands?: boolean
+
+	/**
+	 * Local <1ms DOM semantic SafetyGate configuration.
+	 * Enabled by default when `realtime` is true.
+	 */
+	safety?: SafetyGateConfig
+
+	/**
+	 * Dynamic DOM settlement waiting options used between steps in `realtime` mode.
+	 */
+	domSettledOptions?: DomSettledOptions
+
+	/**
+	 * Optional max_tokens cap for realtime streaming turns.
+	 * @default 300
+	 */
+	streamMaxTokens?: number
 }
 
 /**
@@ -255,7 +290,11 @@ export interface AgentErrorEvent {
  * Union type for all history events
  */
 export type HistoricalEvent =
-	AgentStepEvent | ObservationEvent | UserTakeoverEvent | RetryEvent | AgentErrorEvent
+	| AgentStepEvent
+	| ObservationEvent
+	| UserTakeoverEvent
+	| RetryEvent
+	| AgentErrorEvent
 
 /**
  * Agent lifecycle status.

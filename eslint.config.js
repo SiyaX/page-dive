@@ -11,6 +11,7 @@ export default defineConfig([
 		'packages/*/src/components/ui',
 		'**/.wxt',
 		'**/.output',
+		'packages/core/tests/realtime-*.test.ts',
 	]),
 	{
 		files: ['**/*.{ts,tsx}'],

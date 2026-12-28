@@ -99,6 +99,13 @@ export default function HeroSection() {
 					import.meta.env.DEV && import.meta.env.LLM_API_KEY
 						? import.meta.env.LLM_API_KEY
 						: undefined,
+
+				realtime: true,
+				safety: {
+					onConfirm: async ({ verdict, elementMeta }) => {
+						return window.confirm(`${verdict.reason}\n目标：${elementMeta?.text || ''}`)
+					},
+				},
 			})
 		}
 

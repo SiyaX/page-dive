@@ -18,7 +18,10 @@ import * as dom from './dom'
 import type { FlatDomTree, InteractiveElementDomNode } from './dom/dom_tree/type'
 import { getPageInfo } from './dom/getPageInfo'
 import { patchReact } from './patches/react'
-import { isAnchorElement } from './utils'
+import { type DomSettledOptions, isAnchorElement, isHTMLElement, waitForDomSettled } from './utils'
+
+export type { DomSettledOptions }
+export { isSensitiveFieldAttributes } from './dom'
 
 /**
  * Configuration for PageController
@@ -26,6 +29,32 @@ import { isAnchorElement } from './utils'
 export interface PageControllerConfig extends dom.DomConfig {
 	/** Enable visual mask overlay during operations (default: false) */
 	enableMask?: boolean
+	/** Enable low-latency realtime execution (skips fixed animation sleeps) */
+	realtime?: boolean
+}
+
+/**
+ * Semantic metadata for an indexed DOM element, used by local <1ms SafetyGate.
+ */
+export interface ElementSafetyMeta {
+	index: number
+	tagName: string
+	type?: string
+	role?: string
+	autocomplete?: string
+	name?: string
+	id?: string
+	text: string
+	ariaLabel?: string
+	placeholder?: string
+	href?: string
+	isPassword: boolean
+	isSensitiveInput: boolean
+	isSubmitControl: boolean
+	isSingleLineInput: boolean
+	formAction?: string
+	formMethod?: string
+	isConnected: boolean
 }
 
 /**
@@ -120,6 +149,75 @@ export class PageController extends EventTarget {
 	 */
 	async getLastUpdateTime(): Promise<number> {
 		return this.lastTimeUpdate
+	}
+
+	/**
+	 * Read semantic metadata of an indexed element for fast local safety checks (<1ms).
+	 */
+	async getElementMeta(index: number): Promise<ElementSafetyMeta | null> {
+		const node = this.selectorMap.get(index)
+		if (!node) return null
+
+		const ref = node.ref && isHTMLElement(node.ref) ? node.ref : null
+		const attrs = node.attributes || {}
+		const tagName = (ref?.tagName || node.tagName || '').toLowerCase()
+		const type = (ref?.getAttribute('type') ?? attrs.type)?.toLowerCase()
+		const role = (ref?.getAttribute('role') ?? attrs.role)?.toLowerCase()
+		const autocomplete = ref?.getAttribute('autocomplete') ?? attrs.autocomplete
+		const name = ref?.getAttribute('name') ?? attrs.name
+		const id = ref?.getAttribute('id') ?? attrs.id
+		const ariaLabel = ref?.getAttribute('aria-label') ?? attrs['aria-label']
+		const placeholder = ref?.getAttribute('placeholder') ?? attrs.placeholder
+		const href = ref?.getAttribute('href') ?? attrs.href
+		const rawText =
+			ref?.innerText?.trim() || ref?.textContent?.trim() || this.elementTextMap.get(index) || ''
+
+		const mergedAttrs: Record<string, string> = {
+			...attrs,
+			...(type ? { type } : {}),
+			...(autocomplete ? { autocomplete } : {}),
+			...(name ? { name } : {}),
+			...(id ? { id } : {}),
+		}
+
+		const isPassword = type === 'password'
+		const isSensitiveInput = dom.isSensitiveFieldAttributes(tagName, mergedAttrs)
+
+		const closestForm = ref?.closest?.('form') as HTMLFormElement | null | undefined
+		const isSubmitControl =
+			type === 'submit' ||
+			(tagName === 'button' && (!type || type === 'submit') && Boolean(closestForm))
+
+		const isSingleLineInput =
+			tagName === 'input' && type !== 'checkbox' && type !== 'radio' && type !== 'button'
+
+		return {
+			index,
+			tagName,
+			type,
+			role,
+			autocomplete,
+			name,
+			id,
+			text: rawText.slice(0, 200),
+			ariaLabel,
+			placeholder,
+			href,
+			isPassword,
+			isSensitiveInput,
+			isSubmitControl,
+			isSingleLineInput,
+			formAction: closestForm?.getAttribute('action') ?? undefined,
+			formMethod: closestForm?.getAttribute('method')?.toUpperCase() ?? undefined,
+			isConnected: ref ? ref.isConnected : true,
+		}
+	}
+
+	/**
+	 * Wait dynamically for DOM mutations to settle (replaces hardcoded sleeps in realtime mode).
+	 */
+	async waitForDomSettled(options?: DomSettledOptions): Promise<void> {
+		await waitForDomSettled(options)
 	}
 
 	/**
@@ -246,7 +344,7 @@ export class PageController extends EventTarget {
 			this.assertIndexed()
 			const element = getElementByIndex(this.selectorMap, index)
 			const elemText = this.elementTextMap.get(index)
-			await clickElement(element)
+			await clickElement(element, { realtime: this.config.realtime })
 
 			// Handle links that open in new tabs
 			if (isAnchorElement(element) && element.target === '_blank') {
@@ -276,7 +374,7 @@ export class PageController extends EventTarget {
 			this.assertIndexed()
 			const element = getElementByIndex(this.selectorMap, index)
 			const elemText = this.elementTextMap.get(index)
-			await inputTextElement(element, text)
+			await inputTextElement(element, text, { realtime: this.config.realtime })
 
 			return {
 				success: true,
@@ -298,7 +396,9 @@ export class PageController extends EventTarget {
 			this.assertIndexed()
 			const element = getElementByIndex(this.selectorMap, index)
 			const elemText = this.elementTextMap.get(index)
-			await selectOptionElement(element as HTMLSelectElement, optionText)
+			await selectOptionElement(element as HTMLSelectElement, optionText, {
+				realtime: this.config.realtime,
+			})
 
 			return {
 				success: true,
@@ -324,13 +424,17 @@ export class PageController extends EventTarget {
 		try {
 			const { down, numPages, pixels, index } = options
 
-			this.assertIndexed()
+			if (index !== undefined) {
+				this.assertIndexed()
+			}
 
 			const scrollAmount = (pixels ?? numPages * window.innerHeight) * (down ? 1 : -1)
 
 			const element = index !== undefined ? getElementByIndex(this.selectorMap, index) : null
 
-			const message = await scrollVertically(scrollAmount, element)
+			const message = await scrollVertically(scrollAmount, element, {
+				realtime: this.config.realtime,
+			})
 
 			return {
 				success: true,
@@ -355,13 +459,17 @@ export class PageController extends EventTarget {
 		try {
 			const { right, pixels, index } = options
 
-			this.assertIndexed()
+			if (index !== undefined) {
+				this.assertIndexed()
+			}
 
 			const scrollAmount = pixels * (right ? 1 : -1)
 
 			const element = index !== undefined ? getElementByIndex(this.selectorMap, index) : null
 
-			const message = await scrollHorizontally(scrollAmount, element)
+			const message = await scrollHorizontally(scrollAmount, element, {
+				realtime: this.config.realtime,
+			})
 
 			return {
 				success: true,

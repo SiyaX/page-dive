@@ -1,4 +1,8 @@
-import type { BrowserState } from '@page-agent/page-controller'
+import type {
+	BrowserState,
+	DomSettledOptions,
+	ElementSafetyMeta,
+} from '@page-agent/page-controller'
 
 import type { TabsController } from './TabsController'
 
@@ -52,6 +56,38 @@ export class RemotePageController {
 			type: 'PAGE_CONTROL',
 			action: 'get_last_update_time',
 			targetTabId: this.currentTabId,
+		})
+	}
+
+	async getElementMeta(index: number): Promise<ElementSafetyMeta | null> {
+		if (!this.currentTabId || !isContentScriptAllowed(await this.getCurrentUrl())) {
+			return null
+		}
+		return sendMessage({
+			type: 'PAGE_CONTROL',
+			action: 'get_element_meta',
+			targetTabId: this.currentTabId,
+			payload: [index],
+		})
+	}
+
+	async waitForDomSettled(options?: DomSettledOptions): Promise<void> {
+		if (!this.currentTabId || !isContentScriptAllowed(await this.getCurrentUrl())) {
+			return
+		}
+		await sendMessage({
+			type: 'PAGE_CONTROL',
+			action: 'wait_for_dom_settled',
+			targetTabId: this.currentTabId,
+			payload: options
+				? [
+						{
+							quietMs: options.quietMs,
+							maxWaitMs: options.maxWaitMs,
+							initialDelayMs: options.initialDelayMs,
+						},
+					]
+				: [],
 		})
 	}
 
