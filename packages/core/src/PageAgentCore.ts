@@ -11,6 +11,7 @@ import * as z from 'zod/v4'
 import SYSTEM_PROMPT from './prompts/system_prompt.md?raw'
 import { SafetyGate, scrubSensitiveText } from './safety'
 import {
+	type InstantCommandMatch,
 	type ParsedActionLine,
 	StreamGuard,
 	StreamLineParser,
@@ -221,11 +222,21 @@ export class PageAgentCore extends EventTarget {
 	}
 
 	/**
-	 * external errors (pre-checks/config/hooks) will threw;
-	 * agent errors will be caught and added to history, and return a failed result
+	 * Main entrance
+	 * Execute a natural-language browser task end-to-end and return the final `ExecutionResult`.
+	 * External errors (pre-checks/config/hooks) are thrown; internal agent errors are caught,
+	 * recorded in history, and returned as a failed result.
+	 *
+	 * Steps:
+	 * - 1. Run pre-checks and initialize per-task state, status, and UI mask.
+	 * - 2. Run `onBeforeTask` and handle the Instant Commands fast path (zero LLM call, guarded by `SafetyGate`).
+	 * - 3. Run instant actions if matched
+	 * - 4. Run the main observe-think-act loop (settle DOM, observe state, run realtime or standard LLM step, record history, enforce `maxSteps`).
+	 * - 5. Run `onAfterTask` and return the `ExecutionResult`.
+	 * - 6. Propagate external errors and clean up highlights, mask, abort state, and final status in `finally`.
 	 */
 	async execute(task: string): Promise<ExecutionResult> {
-		// pre-checks
+		// 1. Run pre-checks and initialize per-task state, status, and UI mask
 		if (this.disposed) throw new Error('PageAgent has been disposed. Create a new instance.')
 		if (this.#status === 'running') throw new Error('A task is already running.')
 		if (!task) throw new Error('Task is required')
@@ -249,231 +260,41 @@ export class PageAgentCore extends EventTarget {
 		// Disable ask_user tool if onAskUser is not set
 		if (!this.onAskUser) this.tools.delete('ask_user')
 
-		const onBeforeStep = this.config.onBeforeStep
-		const onAfterStep = this.config.onAfterStep
 		const onBeforeTask = this.config.onBeforeTask
 		const onAfterTask = this.config.onAfterTask
-		const stepDelay = this.config.stepDelay ?? 0.4
-		const maxSteps = this.config.maxSteps
 
-		let step = 0
 		let taskResult: ExecutionResult
 		let finalStatus!: AgentStatus
 
 		await suppress(() => this.pageController.showMask())
 
-		// graceful exit
+		// Graceful execution lifecycle
 		try {
+			// 2. Run onBeforeTask and handle the Instant Commands fast path (zero LLM call, guarded by SafetyGate)
 			await onBeforeTask?.(this)
 
-			// Phase 1 fast path: 1ms Instant Commands (zero LLM call, still gated by SafetyGate)
+			// 3. Handle the Instant Commands fast path (zero LLM call, still gated by SafetyGate)
 			const instantEnabled = this.config.enableInstantCommands ?? Boolean(this.config.realtime)
 			const instant = instantEnabled ? matchInstantCommand(task, this.tools) : null
 			if (instant) {
-				let stepRecorded = false
-				try {
-					signal.throwIfAborted()
-					if (instant.requiresDomIndex) {
-						await this.pageController.updateTree()
-					}
-					const exec = await this.#executeGuardedTool(instant.toolName, instant.input)
-					this.#emitHistoryChange({
-						type: 'step',
-						stepIndex: 0,
-						reflection: {
-							next_goal: `Instant command: ${instant.raw}`,
-						},
-						action: {
-							name: instant.toolName,
-							input: exec.safeInput,
-							output: exec.output,
-						},
-						usage: {
-							promptTokens: 0,
-							completionTokens: 0,
-							totalTokens: 0,
-						},
-					})
-					stepRecorded = true
-
-					const success = !exec.blocked && !exec.output.startsWith('❌')
-					taskResult = {
-						success,
-						data: exec.output,
-						history: this.history,
-					}
-					this.#lastResult = taskResult
-					finalStatus = success ? 'completed' : 'error'
-				} catch (error: unknown) {
-					const isAbortError =
-						(error as any)?.name === 'AbortError' || (error as any)?.rawError?.name === 'AbortError'
-					if (!isAbortError) console.error('Task failed', error)
-					const message = isAbortError ? 'Task aborted' : String(error)
-					this.#emitActivity({ type: 'error', message })
-					this.#emitHistoryChange({ type: 'error', message, rawResponse: error })
-					taskResult = {
-						success: false,
-						data: message,
-						history: this.history,
-					}
-					this.#lastResult = taskResult
-					finalStatus = isAbortError ? 'stopped' : 'error'
-				} finally {
-					if (stepRecorded) {
-						await onAfterStep?.(this, this.history)
-					}
-				}
-
+				const instantOutcome = await this.#runInstant(instant, signal)
+				taskResult = instantOutcome.result
+				finalStatus = instantOutcome.finalStatus
 				await onAfterTask?.(this, taskResult)
 				return taskResult
 			}
 
-			while (true) {
-				await onBeforeStep?.(this, step)
+			// 4. Run the main observe-think-act step loop
+			const loopOutcome = await this.#runStepLoop(signal)
+			taskResult = loopOutcome.result
+			finalStatus = loopOutcome.finalStatus
 
-				// handle internal agent errors
-				try {
-					console.group(`step: ${step}`)
-
-					// @note It's convenient to treat stepDelay / DOM settlement as part of the next step.
-					// Maybe move it to a dedicated try block for better semantics?
-					if (step > 0) {
-						if (
-							this.config.realtime &&
-							typeof this.pageController.waitForDomSettled === 'function'
-						) {
-							await this.pageController.waitForDomSettled({
-								...this.config.domSettledOptions,
-								signal,
-							})
-						} else {
-							await waitFor(stepDelay, signal)
-						}
-					}
-
-					signal.throwIfAborted()
-
-					// observe
-
-					console.log(chalk.blue.bold('👀 Observing...'))
-
-					this.#states.browserState = await this.pageController.getBrowserState()
-					await this.#handleObservations(step)
-
-					let finishedResult: { success: boolean; text: string } | null = null
-
-					if (this.config.realtime) {
-						finishedResult = await this.#executeRealtimeStep(step)
-					} else {
-						// assemble prompts
-
-						const messages = [
-							{ role: 'system' as const, content: this.#getSystemPrompt() },
-							{ role: 'user' as const, content: await this.#assembleUserPrompt() },
-						]
-
-						const macroTool = { AgentOutput: this.#packMacroTool() }
-
-						// invoke LLM
-
-						console.log(chalk.blue.bold('🧠 Thinking...'))
-						this.#emitActivity({ type: 'thinking' })
-
-						const result = await this.#llm.invoke(messages, macroTool, signal, {
-							toolChoiceName: 'AgentOutput',
-							normalizeResponse: (res) => normalizeResponse(res, this.tools),
-						})
-
-						// assemble history
-
-						const macroResult = result.toolResult as MacroToolResult
-						const input = macroResult.input
-						const output = macroResult.output
-						const reflection: Partial<AgentReflection> = {
-							evaluation_previous_goal: input.evaluation_previous_goal,
-							memory: input.memory,
-							next_goal: input.next_goal,
-						}
-						const actionName = Object.keys(input.action)[0]
-						const action: AgentStepEvent['action'] = {
-							name: actionName,
-							input: input.action[actionName],
-							output: output,
-						}
-
-						this.#emitHistoryChange({
-							type: 'step',
-							stepIndex: step,
-							reflection,
-							action,
-							usage: result.usage,
-							rawResponse: result.rawResponse,
-							rawRequest: result.rawRequest,
-						})
-
-						if (actionName === 'done') {
-							finishedResult = {
-								success: action.input?.success ?? false,
-								text: action.input?.text || 'no text provided',
-							}
-						}
-					}
-
-					if (finishedResult) {
-						console.log(
-							chalk.green.bold('Task completed'),
-							finishedResult.success,
-							finishedResult.text
-						)
-						taskResult = {
-							success: finishedResult.success,
-							data: finishedResult.text,
-							history: this.history,
-						}
-						this.#lastResult = taskResult
-						finalStatus = 'completed'
-						break
-					}
-				} catch (error: unknown) {
-					// catch block must not throw error. otherwise the error may be overridden if finally block also throws error.
-
-					const isAbortError =
-						(error as any)?.name === 'AbortError' || (error as any)?.rawError?.name === 'AbortError'
-					if (!isAbortError) console.error('Task failed', error)
-					const message = isAbortError ? 'Task aborted' : String(error)
-					this.#emitActivity({ type: 'error', message: message })
-					this.#emitHistoryChange({ type: 'error', message: message, rawResponse: error })
-					taskResult = { success: false, data: message, history: this.history }
-					this.#lastResult = taskResult
-					finalStatus = isAbortError ? 'stopped' : 'error'
-					break
-				} finally {
-					// finally block runs before the break above.
-
-					console.groupEnd()
-					// @note hook may throw error.
-					// which will override the `break` above and be handled as an external error.
-					// as expected.
-					await onAfterStep?.(this, this.history)
-				}
-
-				step++
-				if (step > maxSteps) {
-					const message = 'Step count exceeded maximum limit'
-					console.error(message)
-					this.#emitActivity({ type: 'error', message: message })
-					this.#emitHistoryChange({ type: 'error', message: message })
-					taskResult = { success: false, data: message, history: this.history }
-					this.#lastResult = taskResult
-					finalStatus = 'error'
-					break
-				}
-			} // while
-
+			// 5. Run onAfterTask hook and return the ExecutionResult
 			await onAfterTask?.(this, taskResult)
 
 			return taskResult
 		} catch (error) {
+			// 6. Propagate external errors and always clean up UI, abort state, and final status
 			this.#emitActivity({ type: 'error', message: String(error) })
 			finalStatus = 'error'
 			throw error
@@ -484,6 +305,243 @@ export class PageAgentCore extends EventTarget {
 			resolveRunning()
 			this.#setStatus(finalStatus)
 		}
+	}
+
+	/**
+	 * Execute a matched instant command without invoking the LLM (still gated by `SafetyGate`).
+	 */
+	async #runInstant(
+		instant: InstantCommandMatch,
+		signal: AbortSignal
+	): Promise<{ result: ExecutionResult; finalStatus: AgentStatus }> {
+		let taskResult!: ExecutionResult
+		let finalStatus!: AgentStatus
+		let stepRecorded = false
+		console.log(chalk.blue.bold('⚡️ Instant task: ' + instant.toolName + ' started'))
+		try {
+			signal.throwIfAborted()
+			if (instant.requiresDomIndex) {
+				await this.pageController.updateTree()
+			}
+			const exec = await this.#executeGuardedTool(instant.toolName, instant.input)
+			this.#emitHistoryChange({
+				type: 'step',
+				stepIndex: 0,
+				reflection: {
+					next_goal: `Instant command: ${instant.raw}`,
+				},
+				action: {
+					name: instant.toolName,
+					input: exec.safeInput,
+					output: exec.output,
+				},
+				usage: {
+					promptTokens: 0,
+					completionTokens: 0,
+					totalTokens: 0,
+				},
+			})
+			stepRecorded = true
+
+			const success = !exec.blocked && !exec.output.startsWith('❌')
+			console.log(chalk.green.bold('Instant completed'), success ? 'success' : 'fail', exec.output)
+			taskResult = {
+				success,
+				data: exec.output,
+				history: this.history,
+			}
+			this.#lastResult = taskResult
+			finalStatus = success ? 'completed' : 'error'
+		} catch (error: unknown) {
+			const isAbortError =
+				(error as any)?.name === 'AbortError' || (error as any)?.rawError?.name === 'AbortError'
+			if (!isAbortError) console.error('Instant Task failed', error)
+			const message = isAbortError ? 'Task aborted' : String(error)
+			this.#emitActivity({ type: 'error', message })
+			this.#emitHistoryChange({ type: 'error', message, rawResponse: error })
+			taskResult = {
+				success: false,
+				data: message,
+				history: this.history,
+			}
+			this.#lastResult = taskResult
+			finalStatus = isAbortError ? 'stopped' : 'error'
+		} finally {
+			if (stepRecorded) {
+				await this.config.onAfterStep?.(this, this.history)
+			}
+		}
+
+		return { result: taskResult, finalStatus }
+	}
+
+	/**
+	 * Run the main observe-think-act loop until task completion, abort/error, or `maxSteps`.
+	 *
+	 * Steps:
+	 * - 1. Invoke `onBeforeStep` and wait for DOM settlement (realtime) or `stepDelay` after step 0.
+	 * - 2. Observe current browser state and process pending system observations.
+	 * - 3. Execute one step via the realtime Action-First path or the standard MacroTool LLM path.
+	 * - 4. Finalize `taskResult` and `finalStatus` on completion or internal error/abort, running `onAfterStep` in `finally`.
+	 * - 5. Increment the step counter and enforce `maxSteps`.
+	 */
+	async #runStepLoop(
+		signal: AbortSignal
+	): Promise<{ result: ExecutionResult; finalStatus: AgentStatus }> {
+		const onBeforeStep = this.config.onBeforeStep
+		const onAfterStep = this.config.onAfterStep
+		const stepDelay = this.config.stepDelay ?? 0.4
+		const maxSteps = this.config.maxSteps
+
+		let step = 0
+		let taskResult!: ExecutionResult
+		let finalStatus!: AgentStatus
+
+		while (true) {
+			await onBeforeStep?.(this, step)
+
+			// Handle internal agent errors for the current step
+			try {
+				console.group(`step: ${step}`)
+
+				// 1. Wait for DOM settlement (realtime) or fixed stepDelay before next observation
+				// @note It's convenient to treat stepDelay / DOM settlement as part of the next step.
+				// Maybe move it to a dedicated try block for better semantics?
+				if (step > 0) {
+					if (this.config.realtime && typeof this.pageController.waitForDomSettled === 'function') {
+						await this.pageController.waitForDomSettled({
+							...this.config.domSettledOptions,
+							signal,
+						})
+					} else {
+						await waitFor(stepDelay, signal)
+					}
+				}
+
+				signal.throwIfAborted()
+
+				// 2. Observe current browser state and de-hydrate DOM tree
+				console.log(chalk.blue.bold('👀 Observing...'))
+				this.#states.browserState = await this.pageController.getBrowserState() // dom dehydration
+				await this.#handleObservations(step)
+
+				// 3. Execute step via realtime Action-First path or standard LLM macro-tool path
+				const finishedResult = this.config.realtime
+					? await this.#executeRealtimeStep(step)
+					: await this.#executeStandardStep(step, signal)
+
+				// 4. Finalize task result and exit loop if completed
+				if (finishedResult) {
+					console.log(
+						chalk.green.bold('Task completed'),
+						finishedResult.success,
+						finishedResult.text
+					)
+					taskResult = {
+						success: finishedResult.success,
+						data: finishedResult.text,
+						history: this.history,
+					}
+					this.#lastResult = taskResult
+					finalStatus = 'completed'
+					break
+				}
+			} catch (error: unknown) {
+				// Catch internal agent/abort errors without throwing so finally can run cleanly
+				const isAbortError =
+					(error as any)?.name === 'AbortError' || (error as any)?.rawError?.name === 'AbortError'
+				if (!isAbortError) console.error('Task failed', error)
+				const message = isAbortError ? 'Task aborted' : String(error)
+				this.#emitActivity({ type: 'error', message: message })
+				this.#emitHistoryChange({ type: 'error', message: message, rawResponse: error })
+				taskResult = { success: false, data: message, history: this.history }
+				this.#lastResult = taskResult
+				finalStatus = isAbortError ? 'stopped' : 'error'
+				break
+			} finally {
+				// finally block runs before the break above.
+				console.groupEnd()
+				// @note hook may throw error.
+				// which will override the `break` above and be handled as an external error.
+				// as expected.
+				await onAfterStep?.(this, this.history)
+			}
+
+			// 5. Advance step counter and enforce maxSteps limit
+			step++
+			if (step > maxSteps) {
+				const message = 'Step count exceeded maximum limit'
+				console.error(message)
+				this.#emitActivity({ type: 'error', message: message })
+				this.#emitHistoryChange({ type: 'error', message: message })
+				taskResult = { success: false, data: message, history: this.history }
+				this.#lastResult = taskResult
+				finalStatus = 'error'
+				break
+			}
+		}
+
+		return { result: taskResult, finalStatus }
+	}
+
+	/**
+	 * Execute a single standard MacroTool LLM step (non-realtime).
+	 */
+	async #executeStandardStep(
+		step: number,
+		signal: AbortSignal
+	): Promise<{ success: boolean; text: string } | null> {
+		// Assemble prompts
+		const messages = [
+			{ role: 'system' as const, content: this.#getSystemPrompt() },
+			{ role: 'user' as const, content: await this.#assembleUserPrompt() },
+		]
+
+		const macroTool = { AgentOutput: this.#packMacroTool() }
+
+		// Invoke LLM
+		console.log(chalk.blue.bold('🧠 Thinking...'))
+		this.#emitActivity({ type: 'thinking' })
+
+		const result = await this.#llm.invoke(messages, macroTool, signal, {
+			toolChoiceName: 'AgentOutput',
+			normalizeResponse: (res) => normalizeResponse(res, this.tools),
+		})
+
+		// Assemble history and check for done action
+		const macroResult = result.toolResult as MacroToolResult
+		const input = macroResult.input
+		const output = macroResult.output
+		const reflection: Partial<AgentReflection> = {
+			evaluation_previous_goal: input.evaluation_previous_goal,
+			memory: input.memory,
+			next_goal: input.next_goal,
+		}
+		const actionName = Object.keys(input.action)[0]
+		const action: AgentStepEvent['action'] = {
+			name: actionName,
+			input: input.action[actionName],
+			output: output,
+		}
+
+		this.#emitHistoryChange({
+			type: 'step',
+			stepIndex: step,
+			reflection,
+			action,
+			usage: result.usage,
+			rawResponse: result.rawResponse,
+			rawRequest: result.rawRequest,
+		})
+
+		if (actionName === 'done') {
+			return {
+				success: action.input?.success ?? false,
+				text: action.input?.text || 'no text provided',
+			}
+		}
+
+		return null
 	}
 
 	/**
